@@ -14,7 +14,9 @@ Input (env):
                    confirms that feeds and the webhook work
 
 A feed seen for the first time is seeded (marked seen, nothing posted) so adding a feed never floods the channel.
-Feed content is untrusted: mentions are disabled and text is truncated.
+Each entry is one message: plain text (title, feed, link) that every client shows, followed by
+Discord's own link preview. Embed-only messages look empty to users who turned link previews off.
+Feed content is untrusted: mentions are disabled, markdown is escaped and text is truncated.
 """
 import datetime as dt
 import json
@@ -84,6 +86,17 @@ def clean(s, n):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def escape_md(s):
+    """Show feed text literally: no bold, masked links, headings or code coming from feed titles."""
+    return re.sub(r"([\\*_~`|\[\]()<>#:])", r"\\\1", s)  # ':' also stops URLs in titles from unfurling
+
+
+def message(title, link, feed):
+    text = f"**{escape_md(clean(title, 250))}** · {escape_md(feed)}"
+    # bare URL on its own line: clickable for everyone, and Discord unfurls it into a preview
+    return f"{text}\n{link}" if link else text
+
+
 def post(webhook, payload):
     payload["allowed_mentions"] = {"parse": []}  # never ping from feed content
     data = json.dumps(payload).encode()
@@ -116,7 +129,7 @@ def main():
     except FileNotFoundError:
         state = {}
     feeds_state = state.setdefault("feeds", {})
-    hard_failures, summary, embeds = [], [], []
+    hard_failures, summary, messages = [], [], []
 
     for feed in feeds:
         st = feeds_state.setdefault(feed["name"], {"seen": [], "failures": 0})
@@ -145,20 +158,19 @@ def main():
             if latest and latest not in batch:
                 batch.append(latest)
                 note += ", latest posted"
-        embeds += [{"title": clean(t, 250), "url": l, "footer": {"text": feed["name"]}} for _, t, l in batch]
+        messages += [message(t, l, feed["name"]) for _, t, l in batch]
         current = [x[0] for x in items]  # remember everything still in the feed, plus some history
         st["seen"] = current + [i for i in st["seen"] if i not in set(current)][:KEEP_IDS]
         print(f"  ok   {feed['name']}: {len(items)} entries, {note}")
         summary.append(f"| {feed['name']} | {note} |")
 
     if post_latest:
-        embeds.insert(0, {"title": f"Latest entries per feed, {now}", "description": "Manual check: feeds and webhook work."})
-    for i in range(0, len(embeds), 10):  # max 10 embeds per message
+        messages.insert(0, f"**Latest entries per feed, {now}**\nManual check: feeds and webhook work.")
+    for content in messages:  # one message per entry, so each link gets its own preview
         if dry:
-            for em in embeds[i:i + 10]:
-                print(f"  DRY {em.get('footer', {}).get('text', '-')}: {em['title']} {em.get('url', '')}")
+            print("  DRY " + content.replace("\n", " | "))
         else:
-            post(webhook, {"embeds": embeds[i:i + 10]})
+            post(webhook, {"content": content})
 
     for gone in set(feeds_state) - {f["name"] for f in feeds}:
         del feeds_state[gone]  # removed from RSS_FEEDS
